@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """
-screener.py — Crypto Screener
-Scans Binance symbols on 4H and 15M timeframes for confluence
-conditions (RSI, EMA squeeze, VWAP, price > EMA200) and sends
-Discord and Telegram alerts when all conditions pass.
+screener.py — Bybit Crypto Screener
+Scans all Bybit USDT perpetuals dynamically.
+Strategy:
+  - 4H: Price > VWAP, Price > EMA9, EMA9 & VWAP near BB Midline (SMA20)
+  - 15M: EMA9 crossed above VWAP & BB Midline, RSI > 50 and rising.
+Sends Telegram alerts and a heartbeat summary.
 """
 
 import time
@@ -12,230 +14,237 @@ from datetime import datetime
 import pandas as pd
 import requests
 import schedule
-from binance.client import Client
-from discord_webhook import DiscordWebhook, DiscordEmbed
+from pybit.unified_trading import HTTP
 from ta.momentum import RSIIndicator
-from ta.trend import EMAIndicator
+from ta.trend import EMAIndicator, SMAIndicator
 
 from config import (
-    BINANCE_API_KEY,
-    BINANCE_SECRET_KEY,
-    DISCORD_WEBHOOK_URL,
     TELEGRAM_BOT_TOKEN,
     TELEGRAM_CHAT_ID,
     SCAN_INTERVAL,
     SQUEEZE_THRESHOLD,
-    SYMBOLS,
 )
 
-# ============================================================
-# Binance client — works without keys for public market data
-# ============================================================
-client = Client(BINANCE_API_KEY, BINANCE_SECRET_KEY)
+# Initialize Bybit public session
+session = HTTP(testnet=False)
 
 
 # ============================================================
 # Data Fetching
 # ============================================================
+def get_all_usdt_perps() -> list:
+    """
+    Fetch all active USDT perpetual symbols from Bybit dynamically.
+    Handles pagination.
+    """
+    symbols = []
+    cursor = None
+    try:
+        while True:
+            response = session.get_instruments_info(
+                category="linear",
+                limit=1000,
+                cursor=cursor
+            )
+            result = response.get("result", {})
+            for item in result.get("list", []):
+                # Filter for USDT futures that are currently trading
+                if item.get("quoteCoin") == "USDT" and item.get("status") == "Trading":
+                    symbols.append(item["symbol"])
+            
+            cursor = result.get("nextPageCursor")
+            if not cursor:
+                break
+    except Exception as e:
+        print(f"Error fetching symbols: {e}")
+    
+    return symbols
+
+
 def get_candles(symbol: str, interval: str, limit: int = 200) -> pd.DataFrame:
     """
-    Fetch OHLCV candle data from Binance for a given symbol and interval.
-
+    Fetch OHLCV klines from Bybit. Bybit returns newest first, so we reverse it.
     Args:
-        symbol:   Trading pair, e.g. "BTCUSDT".
-        interval: Kline interval, e.g. Client.KLINE_INTERVAL_4HOUR.
-        limit:    Number of candles to fetch (max 1000).
-
-    Returns:
-        DataFrame with columns: open, high, low, close, volume (float64).
+        symbol: Trading pair (e.g., 'BTCUSDT')
+        interval: '240' for 4H, '15' for 15M
+        limit: Max candles to fetch
     """
-    raw = client.get_klines(symbol=symbol, interval=interval, limit=limit)
+    res = session.get_kline(
+        category="linear",
+        symbol=symbol,
+        interval=interval,
+        limit=limit
+    )
+    result = res.get("result", {})
+    klines = result.get("list", [])
+    
+    if not klines:
+        return pd.DataFrame()
 
-    df = pd.DataFrame(raw, columns=[
-        "open_time", "open", "high", "low", "close", "volume",
-        "close_time", "quote_asset_volume", "number_of_trades",
-        "taker_buy_base_volume", "taker_buy_quote_volume", "ignore",
+    # Bybit kline format: [startTime, open, high, low, close, volume, turnover]
+    df = pd.DataFrame(klines, columns=[
+        "open_time", "open", "high", "low", "close", "volume", "turnover"
     ])
-
-    # Keep only the columns we need and convert to float
+    
+    # Needs to be chronologically sorted (oldest first) for indicator calculations
+    df = df.iloc[::-1].reset_index(drop=True)
+    
     for col in ("open", "high", "low", "close", "volume"):
         df[col] = df[col].astype(float)
-
-    return df[["open", "high", "low", "close", "volume"]].copy()
+        
+    return df
 
 
 # ============================================================
-# Indicator Calculations — 4H Timeframe
+# Indicator Calculations
 # ============================================================
-def calculate_indicators_4h(df: pd.DataFrame) -> dict:
+def calculate_indicators(df: pd.DataFrame) -> pd.DataFrame:
     """
-    Calculate RSI(14), EMA9, EMA20 (via ta library) and VWAP (manual)
-    on 4H candle data.  Returns the most recent values as a dict.
+    Calculates RSI(14), EMA9, SMA20 (BB Midline), and manual VWAP.
+    Returns df with added indicator columns.
     """
-    # RSI(14) — ta library
-    rsi_indicator = RSIIndicator(close=df["close"], window=14)
-    df["rsi"] = rsi_indicator.rsi()
+    if len(df) < 25:
+        return df
 
-    # EMA9 — ta library
-    ema9_indicator = EMAIndicator(close=df["close"], window=9)
-    df["ema9"] = ema9_indicator.ema_indicator()
+    # RSI(14)
+    df["rsi"] = RSIIndicator(close=df["close"], window=14).rsi()
 
-    # EMA20 — ta library
-    ema20_indicator = EMAIndicator(close=df["close"], window=20)
-    df["ema20"] = ema20_indicator.ema_indicator()
+    # EMA9
+    df["ema9"] = EMAIndicator(close=df["close"], window=9).ema_indicator()
 
-    # VWAP — manual calculation
-    # typical_price = (high + low + close) / 3
+    # SMA20 / BB Midline
+    df["sma20"] = SMAIndicator(close=df["close"], window=20).sma_indicator()
+
+    # VWAP: (High + Low + Close) / 3 * Volume weighted
     typical_price = (df["high"] + df["low"] + df["close"]) / 3.0
     df["vwap"] = (typical_price * df["volume"]).cumsum() / df["volume"].cumsum()
-
-    # Return the latest row values
-    latest = df.iloc[-1]
-    return {
-        "rsi": latest["rsi"],
-        "ema9": latest["ema9"],
-        "ema20": latest["ema20"],
-        "vwap": latest["vwap"],
-        "close": latest["close"],
-    }
-
-
-# ============================================================
-# Indicator Calculations — 15M Timeframe
-# ============================================================
-def calculate_ema200_15m(df: pd.DataFrame) -> float:
-    """
-    Calculate EMA200 on 15M candle data and return the latest value.
-    """
-    ema200_indicator = EMAIndicator(close=df["close"], window=200)
-    df["ema200"] = ema200_indicator.ema_indicator()
-    return float(df["ema200"].iloc[-1])
+    
+    return df
 
 
 # ============================================================
 # Condition Checks
 # ============================================================
-def check_squeeze(ema9: float, ema20: float, vwap: float, threshold: float) -> bool:
+def check_4h_confluence(df_4h: pd.DataFrame) -> bool:
     """
-    Check whether EMA9, EMA20 and VWAP are 'squeezing', i.e. all
-    three are within `threshold` percent of each other.
-
-    Squeeze logic:
-        avg = mean(ema9, ema20, vwap)
-        abs(ema9 - ema20)  / avg * 100 < threshold  AND
-        abs(ema20 - vwap)  / avg * 100 < threshold
+    Higher Time Frame (4H):
+    - Price > VWAP
+    - Price > EMA9
+    - EMA9 and VWAP are within 0.5% of SMA20 (BB Midline)
     """
-    avg = (ema9 + ema20 + vwap) / 3.0
-    if avg == 0:
+    if df_4h.empty or len(df_4h) < 25:
+        return False
+        
+    latest = df_4h.iloc[-1]
+    
+    price = latest["close"]
+    vwap = latest["vwap"]
+    ema9 = latest["ema9"]
+    sma20 = latest["sma20"]
+    
+    if pd.isna(price) or pd.isna(vwap) or pd.isna(ema9) or pd.isna(sma20):
         return False
 
-    cond1 = abs(ema9 - ema20) / avg * 100 < threshold
-    cond2 = abs(ema20 - vwap) / avg * 100 < threshold
-    return cond1 and cond2
+    # Check price is above VWAP and EMA9
+    if not (price > vwap and price > ema9):
+        return False
+        
+    # Check squeeze: EMA9 and VWAP within 0.5% (SQUEEZE_THRESHOLD) of SMA20
+    # Spread formula: abs(value - target) / target * 100
+    ema9_dist = abs(ema9 - sma20) / sma20 * 100
+    vwap_dist = abs(vwap - sma20) / sma20 * 100
+    
+    if ema9_dist < SQUEEZE_THRESHOLD and vwap_dist < SQUEEZE_THRESHOLD:
+        return True
+        
+    return False
+
+
+def check_15m_trigger(df_15m: pd.DataFrame) -> bool:
+    """
+    Lower Time Frame (15M):
+    - Wait for EMA9 to cross above VWAP and BB Midline (SMA20)
+    - RSI(14) > 50 and rising
+    """
+    if df_15m.empty or len(df_15m) < 25:
+        return False
+        
+    prev = df_15m.iloc[-2]
+    curr = df_15m.iloc[-1]
+    
+    # Check for NaN
+    if pd.isna(curr["ema9"]) or pd.isna(curr["vwap"]) or pd.isna(curr["sma20"]) or pd.isna(curr["rsi"]):
+        return False
+        
+    # Condition: EMA9 crossed above VWAP
+    ema9_cross_vwap = (prev["ema9"] <= prev["vwap"]) and (curr["ema9"] > curr["vwap"])
+    
+    # Condition: EMA9 crossed above SMA20
+    ema9_cross_sma20 = (prev["ema9"] <= prev["sma20"]) and (curr["ema9"] > curr["sma20"])
+    
+    # Must cross BOTH or have crossed one and remains above the other while crossing the second...
+    # For a strict breakout: "EMA9 crossed above VWAP and BB Midline"
+    # To prevent missing consecutive crosses, we accept if it crossed at least one of them right now, 
+    # and is CURRENTLY above both.
+    crossed_recently = ema9_cross_vwap or ema9_cross_sma20
+    is_above_both = (curr["ema9"] > curr["vwap"]) and (curr["ema9"] > curr["sma20"])
+    
+    # RSI > 50 and rising
+    rsi_ok = (curr["rsi"] > 50) and (curr["rsi"] > prev["rsi"])
+    
+    return crossed_recently and is_above_both and rsi_ok
 
 
 def check_conditions(symbol: str) -> dict | None:
     """
-    Run the full screening pipeline for a single symbol:
-      1. Fetch 4H candles → RSI, EMA9, EMA20, VWAP
-      2. RSI >= 50
-      3. Squeeze confirmed
-      4. Fetch 15M candles → EMA200
-      5. Price > EMA200
-
-    Returns a result dict if ALL conditions pass, else None.
+    Run the full screening pipeline for a single Bybit symbol.
     """
-    # --- 4H analysis ---
-    df_4h = get_candles(symbol, Client.KLINE_INTERVAL_4HOUR, limit=200)
-    indicators = calculate_indicators_4h(df_4h)
-
-    rsi = indicators["rsi"]
-    ema9 = indicators["ema9"]
-    ema20 = indicators["ema20"]
-    vwap = indicators["vwap"]
-
-    # Condition 1: RSI(14) >= 50 on 4H
-    if rsi < 50:
+    # --- 4H Analysis ---
+    df_4h = get_candles(symbol, interval="240", limit=50)
+    df_4h = calculate_indicators(df_4h)
+    
+    if not check_4h_confluence(df_4h):
         return None
-
-    # Condition 2: EMA/VWAP squeeze on 4H
-    if not check_squeeze(ema9, ema20, vwap, SQUEEZE_THRESHOLD):
+        
+    # --- 15M Analysis ---
+    df_15m = get_candles(symbol, interval="15", limit=100)
+    df_15m = calculate_indicators(df_15m)
+    
+    if not check_15m_trigger(df_15m):
         return None
-
-    # --- 15M analysis ---
-    df_15m = get_candles(symbol, Client.KLINE_INTERVAL_15MINUTE, limit=250)
-    ema200 = calculate_ema200_15m(df_15m)
-
-    # Use the latest 15M close as current price for the price > EMA200 check
-    price_15m = float(df_15m["close"].iloc[-1])
-
-    # Condition 3: current price > EMA200 on 15M
-    if price_15m <= ema200:
-        return None
-
-    # All conditions passed
+        
+    # All conditions passed. We collect data for the alert.
+    curr_15m = df_15m.iloc[-1]
+    
     return {
         "symbol": symbol,
-        "price": price_15m,
-        "rsi": rsi,
-        "ema9": ema9,
-        "ema20": ema20,
-        "vwap": vwap,
-        "ema200": ema200,
+        "price": curr_15m["close"],
+        "vwap": curr_15m["vwap"],
+        "ema9": curr_15m["ema9"],
+        "sma20": curr_15m["sma20"],
+        "rsi": curr_15m["rsi"]
     }
 
 
 # ============================================================
-# Discord Alert
-# ============================================================
-def send_alert(data: dict) -> None:
-    """
-    Send a formatted Discord webhook alert for a matching symbol.
-    Silently skips if no webhook URL is configured.
-    """
-    if not DISCORD_WEBHOOK_URL:
-        return
-
-    content = (
-        f"🚨 **{data['symbol']}** — All conditions matched\n"
-        f"💰 Price: ${data['price']:.4f}\n"
-        f"📊 RSI (4H): {data['rsi']:.1f}\n"
-        f"📈 EMA9: {data['ema9']:.4f}\n"
-        f"📈 EMA20: {data['ema20']:.4f}\n"
-        f"📊 VWAP: {data['vwap']:.4f}\n"
-        f"✅ EMA Squeeze: confirmed\n"
-        f"✅ Price > EMA200 (15M): confirmed"
-    )
-
-    webhook = DiscordWebhook(url=DISCORD_WEBHOOK_URL, content=content)
-    response = webhook.execute()
-    if response and response.status_code in (200, 204):
-        print(f"  ✅ Discord alert sent for {data['symbol']}")
-    else:
-        status = response.status_code if response else "N/A"
-        print(f"  ❌ Discord alert failed for {data['symbol']} (status: {status})")
-
-
-# ============================================================
-# Telegram Alert
+# Telegram Alerts
 # ============================================================
 def send_telegram_alert(data: dict) -> None:
     """
-    Send a formatted Telegram message for a matching symbol.
-    Silently skips if no Bot Token or Chat ID is configured.
+    Send the breakout signal alert message.
     """
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return
 
     text = (
-        f"🚨 *{data['symbol']}* — All conditions matched\n"
-        f"💰 Price: `${data['price']:.4f}`\n"
-        f"📊 RSI (4H): `{data['rsi']:.1f}`\n"
-        f"📈 EMA9: `{data['ema9']:.4f}`\n"
-        f"📈 EMA20: `{data['ema20']:.4f}`\n"
+        f"🚀 *Breakout Signal: {data['symbol']}*\n"
+        f"EMA9 crossed above VWAP and BB Midline. RSI confirms bullish momentum.\n\n"
+        f"💰 Current Price: `${data['price']:.4f}`\n"
         f"📊 VWAP: `{data['vwap']:.4f}`\n"
-        f"✅ EMA Squeeze: confirmed\n"
-        f"✅ Price > EMA200 (15M): confirmed"
+        f"📈 EMA9: `{data['ema9']:.4f}`\n"
+        f"📈 SMA20 (BB Mid): `{data['sma20']:.4f}`\n"
+        f"📊 RSI(14): `{data['rsi']:.1f}`\n"
+        f"⏱ Timeframe: 15M Trigger (4H Confluence)"
     )
 
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
@@ -246,37 +255,23 @@ def send_telegram_alert(data: dict) -> None:
     }
 
     try:
-        response = requests.post(url, json=payload, timeout=10)
-        if response.status_code == 200:
-            print(f"  ✅ Telegram alert sent for {data['symbol']}")
-        else:
-            print(f"  ❌ Telegram alert failed for {data['symbol']} (status: {response.status_code})")
+        requests.post(url, json=payload, timeout=10)
     except Exception as e:
         print(f"  ❌ Telegram alert error for {data['symbol']}: {e}")
 
 
-# ============================================================
-# Main Scanning Loop
-# ============================================================
-def send_telegram_summary(matched: int, symbols: list) -> None:
+def send_telegram_summary(matched: int, total_checked: int) -> None:
     """
     Send a Telegram summary after every scan cycle.
-    If no conditions matched, sends a heartbeat "no signals" message.
     """
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return
 
     if matched > 0:
-        # Individual alerts already sent — no extra summary needed
+        # Breakout signals were already sent individually.
         return
 
-    timestamp = datetime.now().strftime("%H:%M:%S")
-    symbols_str = ", ".join(symbols)
-    text = (
-        f"✅ Scan complete — no signals found\n"
-        f"🕐 Time: {timestamp}\n"
-        f"📋 All symbols checked:\n{symbols_str}"
-    )
+    text = f"✅ Scan complete — no breakout signals found. {total_checked} symbols scanned."
 
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     payload = {
@@ -291,55 +286,52 @@ def send_telegram_summary(matched: int, symbols: list) -> None:
         print(f"  ❌ Telegram summary error: {e}")
 
 
+# ============================================================
+# Main Scanning Loop
+# ============================================================
 def scan_all() -> None:
-    """
-    Iterate over every symbol in config.SYMBOLS, run the full
-    condition check, and send alerts for matches.  Each symbol
-    is wrapped in try/except so one failure does not crash the
-    entire scan.
-    After every scan, always sends a Telegram message (either
-    the individual symbol alerts, or a summary if nothing matched).
-    """
     matched = 0
-    total = len(SYMBOLS)
-
+    
     print(f"\n{'='*50}")
     print(f"  Scan started at {datetime.now().strftime('%H:%M:%S')}")
     print(f"{'='*50}")
+    
+    # 1. Fetch dynamic symbols
+    print("  Fetching USDT perpetual symbols from Bybit...")
+    symbols = get_all_usdt_perps()
+    total = len(symbols)
+    print(f"  Found {total} symbols to scan.\n")
 
-    for symbol in SYMBOLS:
+    # 2. Iterate and check conditions
+    for symbol in symbols:
         try:
             result = check_conditions(symbol)
             if result:
                 matched += 1
-                print(f"  🟢 {symbol} — ALL CONDITIONS MET")
-                send_alert(result)
+                print(f"  🟢 {symbol} — BREAKOUT DETECTED")
                 send_telegram_alert(result)
             else:
-                print(f"  ⚪ {symbol} — conditions not met")
+                pass # Suppress output for unmatched to keep logs clean
+                
         except Exception as exc:
-            print(f"  🔴 {symbol} — ERROR: {exc}")
+            # Uncomment below if you want verbose error logs per symbol
+            # print(f"  🔴 {symbol} — ERROR: {exc}")
+            pass
 
     timestamp = datetime.now().strftime("%H:%M:%S")
     print(f"\n[{timestamp}] Scan complete — {matched}/{total} matched\n")
 
-    # Always notify Telegram — send summary if nothing matched
-    send_telegram_summary(matched, SYMBOLS)
+    # 3. Always notify Telegram summary
+    send_telegram_summary(matched, total)
 
 
 # ============================================================
 # Entry Point
 # ============================================================
 def main() -> None:
-    """
-    Run scan_all() once immediately on startup, then schedule it
-    to run every SCAN_INTERVAL seconds.
-    """
-    print("🚀 Crypto Screener started")
-    print(f"   Symbols : {', '.join(SYMBOLS)}")
+    print("🚀 Bybit Crypto Screener started")
     print(f"   Interval: every {SCAN_INTERVAL}s")
     print(f"   Squeeze : {SQUEEZE_THRESHOLD}% threshold")
-    print(f"   Discord : {'configured' if DISCORD_WEBHOOK_URL else 'NOT configured'}")
     print(f"   Telegram: {'configured' if (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID) else 'NOT configured'}")
 
     # Immediate first scan
