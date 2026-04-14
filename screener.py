@@ -8,7 +8,7 @@ Phase 3 Additions:
 """
 
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 import numpy as np
 import sqlite3
 
@@ -72,7 +72,7 @@ def insert_trade(symbol: str, entry: float, sl: float, tp: float, risk: float):
 # Phase 1: Global Market Filters
 # ============================================================
 def is_active_session() -> bool:
-    utc_hour = datetime.utcnow().hour
+    utc_hour = datetime.now(timezone.utc).hour
     for start_hr, end_hr in ACTIVE_SESSIONS:
         if start_hr <= utc_hour < end_hr:
             return True
@@ -84,18 +84,13 @@ def get_btc_momentum() -> dict:
         if df_daily.empty or len(df_daily) < 30:
             return {"is_healthy": False, "message": "Not enough BTC data"}
             
-        adx_ind = ADXIndicator(high=df_daily["high"], low=df_daily["low"], close=df_daily["close"], window=14)
-        df_daily["adx"] = adx_ind.adx()
         df_daily["ema50"] = EMAIndicator(close=df_daily["close"], window=50).ema_indicator()
         
         latest = df_daily.iloc[-1]
         is_uptrend = latest["close"] > latest["ema50"]
-        has_momentum = latest["adx"] > 20
         
         if not is_uptrend:
             return {"is_healthy": False, "message": "BTC Daily is Bearish (Price < EMA50). Pausing Longs."}
-        if not has_momentum:
-            return {"is_healthy": False, "message": f"BTC Daily lacks trend momentum (ADX: {latest['adx']:.1f} < 20). Choppy market."}
             
         return {"is_healthy": True, "message": "BTC is trending and healthy."}
     except Exception as e:
@@ -377,7 +372,7 @@ def poll_open_trades() -> None:
 # ============================================================
 def scan_all() -> None:
     print(f"\n{'='*50}")
-    print(f"  Scan started at {datetime.utcnow().strftime('%H:%M:%S')} UTC")
+    print(f"  Scan started at {datetime.now(timezone.utc).strftime('%H:%M:%S')} UTC")
     
     if not is_active_session():
         send_telegram_summary(0, 0, "Outside of ACTIVE_SESSIONS trading hours.")
@@ -406,7 +401,7 @@ def scan_all() -> None:
         except Exception:
             pass
 
-    print(f"\n[{datetime.utcnow().strftime('%H:%M:%S')}] Scan complete — {matched}/{total} matched\n")
+    print(f"\n[{datetime.now(timezone.utc).strftime('%H:%M:%S')}] Scan complete — {matched}/{total} matched\n")
     send_telegram_summary(matched, total, "")
 
 
