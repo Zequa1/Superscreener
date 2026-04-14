@@ -1,7 +1,7 @@
 import os
 
 # ============================================================
-# config.py — Bybit Crypto Screener Configuration (Phase 2)
+# config.py — Bybit Crypto Screener Configuration (Phase 3)
 # ============================================================
 
 # --- Telegram Bot ---
@@ -18,8 +18,12 @@ MIN_RR_RATIO = float(os.getenv("MIN_RR_RATIO", 4.0))
 ACTIVE_SESSIONS = [(0, 24)] 
 
 # --- Phase 2: Orderflow & Divergences ---
-# Require Open Interest to have increased by this % over the last hour
 MIN_OI_INCREASE_PCT = float(os.getenv("MIN_OI_INCREASE_PCT", 0.5))
-
-# If True, setup is rejected unless a Bullish RSI Divergence is detected
 REQUIRE_RSI_DIVERGENCE = os.getenv("REQUIRE_RSI_DIVERGENCE", "True").lower() == "true"
+
+# --- Phase 3: Live Trade Tracking ---
+# How often to check the live price for open trades (in seconds)
+TRADE_POLL_INTERVAL = int(os.getenv("TRADE_POLL_INTERVAL", 60))
+
+# Move stop loss to breakeven when price hits this R multiplier (e.g. 2R)
+BREAKEVEN_TRIGGER_R = float(os.getenv("BREAKEVEN_TRIGGER_R", 2.0))
