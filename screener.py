@@ -258,12 +258,47 @@ def send_telegram_alert(data: dict) -> None:
 # ============================================================
 # Main Scanning Loop
 # ============================================================
+def send_telegram_summary(matched: int, symbols: list) -> None:
+    """
+    Send a Telegram summary after every scan cycle.
+    If no conditions matched, sends a heartbeat "no signals" message.
+    """
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+
+    if matched > 0:
+        # Individual alerts already sent — no extra summary needed
+        return
+
+    timestamp = datetime.now().strftime("%H:%M:%S")
+    symbols_str = ", ".join(symbols)
+    text = (
+        f"✅ Scan complete — no signals found\n"
+        f"🕐 Time: {timestamp}\n"
+        f"📋 All symbols checked:\n{symbols_str}"
+    )
+
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload = {
+        "chat_id": TELEGRAM_CHAT_ID,
+        "text": text,
+        "parse_mode": "Markdown"
+    }
+
+    try:
+        requests.post(url, json=payload, timeout=10)
+    except Exception as e:
+        print(f"  ❌ Telegram summary error: {e}")
+
+
 def scan_all() -> None:
     """
     Iterate over every symbol in config.SYMBOLS, run the full
     condition check, and send alerts for matches.  Each symbol
     is wrapped in try/except so one failure does not crash the
     entire scan.
+    After every scan, always sends a Telegram message (either
+    the individual symbol alerts, or a summary if nothing matched).
     """
     matched = 0
     total = len(SYMBOLS)
@@ -287,6 +322,9 @@ def scan_all() -> None:
 
     timestamp = datetime.now().strftime("%H:%M:%S")
     print(f"\n[{timestamp}] Scan complete — {matched}/{total} matched\n")
+
+    # Always notify Telegram — send summary if nothing matched
+    send_telegram_summary(matched, SYMBOLS)
 
 
 # ============================================================
