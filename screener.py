@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 import sqlite3
 import pytz
 
+import numpy as np
 import pandas as pd
 import requests
 import schedule

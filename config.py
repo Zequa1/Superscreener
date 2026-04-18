@@ -1,28 +1,38 @@
+"""Runtime configuration.
+
+For local development you can edit values directly.
+For Railway / cloud deploys, prefer environment variables.
+"""
+
 import os
 
-# ============================================================
-# config.py — Dual Markets Configuration 
-# ============================================================
+# Optional: keep existing fields for compatibility
+DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "")
+BINANCE_API_KEY = os.getenv("BINANCE_API_KEY", "")
+BINANCE_SECRET_KEY = os.getenv("BINANCE_SECRET_KEY", "")
 
-# --- Telegram Bot ---
+# Telegram (used by screener.py)
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
-# --- Screening Parameters ---
-SQUEEZE_THRESHOLD = float(os.getenv("SQUEEZE_THRESHOLD", 0.5))  # percent
-SCAN_INTERVAL = int(os.getenv("SCAN_INTERVAL", 900))  # 15 minutes (Updated per request)
+# How close EMAs/VWAP need to be to count as squeezing (0.5 = 0.5%)
+SQUEEZE_THRESHOLD = float(os.getenv("SQUEEZE_THRESHOLD", "0.5"))
 
-# --- Phase 1: Market Filters (Crypto) ---
-MIN_24H_VOLUME_USDT = float(os.getenv("MIN_24H_VOLUME_USDT", 10_000_000))
-MIN_RR_RATIO = float(os.getenv("MIN_RR_RATIO", 4.0))
+# How often to scan in seconds (300 = every 5 minutes)
+SCAN_INTERVAL = int(os.getenv("SCAN_INTERVAL", "300"))
 
-# UTC Active hours for Crypto (0-24 means 24/7)
-ACTIVE_SESSIONS = [(0, 24)] 
+# Strategy / filters (defaults are conservative)
+MIN_24H_VOLUME_USDT = float(os.getenv("MIN_24H_VOLUME_USDT", "100000"))
+MIN_RR_RATIO = float(os.getenv("MIN_RR_RATIO", "4"))
+MIN_OI_INCREASE_PCT = float(os.getenv("MIN_OI_INCREASE_PCT", "5"))
+REQUIRE_RSI_DIVERGENCE = os.getenv("REQUIRE_RSI_DIVERGENCE", "true").lower() in ("1", "true", "yes")
 
-# --- Phase 2: Orderflow & Divergences ---
-MIN_OI_INCREASE_PCT = float(os.getenv("MIN_OI_INCREASE_PCT", 0.5))
-REQUIRE_RSI_DIVERGENCE = os.getenv("REQUIRE_RSI_DIVERGENCE", "True").lower() == "true"
+# Trade management polling
+TRADE_POLL_INTERVAL = int(os.getenv("TRADE_POLL_INTERVAL", "60"))
+BREAKEVEN_TRIGGER_R = float(os.getenv("BREAKEVEN_TRIGGER_R", "0.5"))
 
-# --- Phase 3: Live Trade Tracking ---
-TRADE_POLL_INTERVAL = int(os.getenv("TRADE_POLL_INTERVAL", 60))
-BREAKEVEN_TRIGGER_R = float(os.getenv("BREAKEVEN_TRIGGER_R", 2.0))
+# Coins to scan (used by some variants/scripts)
+SYMBOLS = os.getenv(
+    "SYMBOLS",
+    "BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,ADAUSDT,AVAXUSDT,DOGEUSDT",
+).split(",")

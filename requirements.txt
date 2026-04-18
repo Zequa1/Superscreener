@@ -1,9 +1,22 @@
 pybit==5.9.0
 pandas==2.2.3
 ta==0.11.0
+numpy==1.26.4
 requests==2.32.3
 schedule==1.2.2
+pytz==2025.2
+
 yfinance==0.2.36
 yahoo_fin==0.8.9.1
 lxml==5.1.0
 html5lib==1.1
+
+# Web dashboard (CryptoSuperScreener/app.py)
+Flask==3.0.3
+flask-cors==4.0.1
+Flask-Session==0.8.0
+cachelib==0.13.0
+tqdm==4.66.4
+ccxt==4.4.79
+plotly==5.22.0
+bidask==2.0.1
