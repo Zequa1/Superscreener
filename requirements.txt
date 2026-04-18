@@ -17,6 +17,6 @@ flask-cors==4.0.1
 Flask-Session==0.8.0
 cachelib==0.13.0
 tqdm==4.66.4
-ccxt==4.4.79
+ccxt==4.5.49
 plotly==5.22.0
 bidask==2.0.1
